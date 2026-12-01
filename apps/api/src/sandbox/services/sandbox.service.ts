@@ -20,6 +20,7 @@ import { Not, Repository, LessThan, In, JsonContains, FindOptionsWhere, ILike } 
 import { Sandbox } from '../entities/sandbox.entity'
 import { SandboxFork } from '../entities/sandbox-fork.entity'
 import { CreateSandboxDto } from '../dto/create-sandbox.dto'
+import type { DeleteSandboxIfMatchesDto } from '../dto/delete-sandbox-if-matches.dto'
 import { CreateSandboxSnapshotDto } from '../dto/create-sandbox-snapshot.dto'
 import { ForkSandboxDto } from '../dto/fork-sandbox.dto'
 import { ResizeSandboxDto } from '../dto/resize-sandbox.dto'
@@ -2012,7 +2013,11 @@ export class SandboxService {
     await this.redis.del(lockKey)
   }
 
-  async destroy(sandboxIdOrName: string, organizationId?: string): Promise<Sandbox> {
+  async destroy(
+    sandboxIdOrName: string,
+    organizationId?: string,
+    expected?: DeleteSandboxIfMatchesDto,
+  ): Promise<Sandbox> {
     const sandbox = await this.findOneByIdOrName(sandboxIdOrName, organizationId)
     await assertRunnerDeleteAllowed(this.redis, sandbox.runnerId)
 
@@ -2036,8 +2041,23 @@ export class SandboxService {
     const updatedSandbox = await this.sandboxRepository.updateWhere(sandbox.id, {
       updateData,
       whereCondition: { pending: sandbox.pending, state: sandbox.state },
-      // Recheck the fresh row after acquiring its write lock; closes a DELETE/maintenance-entry race.
-      beforeUpdate: (lockedSandbox) => assertRunnerDeleteAllowed(this.redis, lockedSandbox.runnerId),
+      beforeUpdate: async (locked) => {
+        if (
+          expected &&
+          (locked.id !== sandboxIdOrName ||
+            locked.organizationId !== organizationId ||
+            locked.pending !== false ||
+            locked.state !== expected.state ||
+            locked.desiredState !== expected.desiredState ||
+            locked.desiredState === SandboxDesiredState.DESTROYED ||
+            (expected.appLabel === 'closed_app_id' && (!expected.appId || !!locked.labels?.app_id)) ||
+            (expected.appId === null && !!locked.labels?.closed_app_id) ||
+            (locked.labels?.[expected.appLabel ?? 'app_id'] ?? null) !== expected.appId)
+        ) {
+          throw new ConflictException('Sandbox changed since it was selected')
+        }
+        await assertRunnerDeleteAllowed(this.redis, locked.runnerId)
+      },
     })
 
     this.eventEmitter.emit(SandboxEvents.DESTROYED, new SandboxDestroyedEvent(updatedSandbox))

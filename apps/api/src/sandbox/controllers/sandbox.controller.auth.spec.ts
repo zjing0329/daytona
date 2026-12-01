@@ -87,8 +87,8 @@ describe('[AUTH] SandboxController', () => {
     expect(getRequiredOrganizationResourcePermissions(SandboxController, methodName)).toBeUndefined()
   })
 
-  it('deleteSandbox', () => {
-    const methodName = trackMethod('deleteSandbox')
+  it.each(['deleteSandbox', 'deleteSandboxIfMatches'] as const)('%s', (name) => {
+    const methodName = trackMethod(name)
     expect(isPublicEndpoint(SandboxController, methodName)).toBe(false)
     expectArrayMatch(getAllowedAuthStrategies(SandboxController, methodName), [
       AuthStrategyType.API_KEY,

@@ -11,14 +11,18 @@ const {AllExceptionsFilter}=require('../../filters/all-exceptions.filter.ts')
 const {SandboxEvents}=require('../constants/sandbox-events.constants.ts')
 const START={id:'00000000-0000-4000-8000-000000000021',name:'isolated',runnerId:'00000000-0000-4000-8000-000000000031',state:'started',desiredState:'started',pending:false,backupState:'Completed',organizationId:'test-org'}
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}}
-function fixture(redis){
+function fixture(redis, initial = START, concurrentUpdate = {}){
  const stats={writes:0,events:[],committed:false,validations:0}
- let row={...START}
+ let row={...initial}
  const repo=Object.create(SandboxRepository.prototype)
  repo.emitUpdateEvents=()=>stats.events.push('repository-event');repo.invalidateLookupCacheOnUpdate=()=>{}
  Object.defineProperty(repo,'manager',{value:{transaction:async work=>{
+  row = {...row, ...concurrentUpdate}
   const entity={...row,assertValid:()=>stats.validations++,enforceInvariants:()=>({})}
-  const result=await work({findOne:async(_target,q)=>{assert.equal(q.lock.mode,'pessimistic_write');return entity},update:async(_target,_id,patch)=>{stats.writes++;row={...row,...patch}}})
+  const result=await work({findOne:async(_target,q)=>{
+   assert.equal(q.lock.mode,'pessimistic_write')
+   return Object.entries(q.where).every(([key,value])=>entity[key]===value) ? entity : null
+  },update:async(_target,_id,patch)=>{stats.writes++;row={...row,...patch}}})
   stats.committed=true;return result
  }}})
  const service=Object.create(SandboxService.prototype)
@@ -53,10 +57,166 @@ test('normal deletion preserves soft-delete fields and emits DESTROYED only afte
  assert.equal(result.desiredState,'destroyed');assert.equal(result.pending,true);assert.equal(result.backupState,'None');assert.match(result.name,/^DESTROYED_/)
  assert.equal(f.stats.writes,1);assert.ok(f.stats.events.includes(SandboxEvents.DESTROYED))
 })
+
+const stopped = {...START, state: 'stopped', desiredState: 'stopped', labels: {app_id: 'mine'}}
+const expected = {state: 'stopped', desiredState: 'stopped', appId: 'mine'}
+const availableRedis = {pttl: async () => -2}
+for (const [name, change] of Object.entries({
+  resumed: {state: 'started', desiredState: 'started'},
+  resuming: {pending: true, desiredState: 'started'},
+  relabeled: {labels: {app_id: 'other'}},
+  unassigned: {labels: {}},
+  reallocated: {organizationId: 'other-org'},
+  archiving: {desiredState: 'archived'},
+})) {
+  test('guarded delete rejects a sandbox ' + name + ' before the row lock', async () => {
+    const f = fixture(availableRedis, stopped, change)
+    await assert.rejects(f.service.destroy(stopped.id, stopped.organizationId, expected), e => e.getStatus() === 409)
+    assert.deepEqual(f.row(), {...stopped, ...change})
+    assert.equal(f.stats.writes, 0)
+    assert.deepEqual(f.stats.events, [])
+  })
+}
+
+test('released workspace can be destroyed only while still bound to the selected app', async () => {
+  const closed = {...stopped, labels: {closed_app_id: 'mine'}}
+  const target = {...expected, appLabel: 'closed_app_id'}
+  const staleUnassigned = fixture(availableRedis, {...stopped, labels: {}}, {labels: closed.labels})
+  await assert.rejects(staleUnassigned.service.destroy(closed.id, closed.organizationId, {...expected, appId: null}),
+    e => e.getStatus() === 409)
+  assert.equal(staleUnassigned.stats.writes, 0)
+  const valid = fixture(availableRedis, closed)
+  await valid.service.destroy(closed.id, closed.organizationId, target)
+  assert.equal(valid.stats.writes, 1)
+  for (const labels of [{closed_app_id: 'other'}, {closed_app_id: 'mine', app_id: 'new-owner'}]) {
+    const rebound = fixture(availableRedis, closed, {labels})
+    await assert.rejects(rebound.service.destroy(closed.id, closed.organizationId, target), e => e.getStatus() === 409)
+    assert.equal(rebound.stats.writes, 0)
+  }
+})
+
+test('explicit null matches only a sandbox still without an app at commit', async () => {
+  const unassigned = {...stopped, labels: {}}
+  const target = {...expected, appId: null}
+  const reassigned = fixture(availableRedis, unassigned, {labels: {app_id: 'new-app'}})
+  await assert.rejects(reassigned.service.destroy(stopped.id, stopped.organizationId, target), e => e.getStatus() === 409)
+  assert.equal(reassigned.stats.writes, 0)
+  assert.deepEqual(reassigned.stats.events, [])
+
+  for (const [row, condition] of [[unassigned, target], [stopped, expected]]) {
+    const f = fixture(availableRedis, row)
+    const result = await f.service.destroy(row.id, row.organizationId, condition)
+    assert.equal(result.desiredState, 'destroyed')
+    assert.equal(f.stats.writes, 1)
+    assert.ok(f.stats.events.includes(SandboxEvents.DESTROYED))
+  }
+})
+
+test('controller validation requires every delete condition, including an explicit appId', async () => {
+  const {ValidationPipe} = require('@nestjs/common')
+  const metatype = Reflect.getMetadata('design:paramtypes', SandboxController.prototype, 'deleteSandboxIfMatches')[2]
+  const pipe = new ValidationPipe({transform: true})
+  const validate = body => pipe.transform(body, {type: 'body', metatype})
+  for (const key of Object.keys(expected)) {
+    const partial = {...expected}
+    delete partial[key]
+    await assert.rejects(validate(partial), e => e.getStatus() === 400)
+  }
+  for (const invalid of [null, [], {state: 'invalid'}, {...expected, appId: false}, {...expected, desiredState: null}]) {
+    await assert.rejects(validate(invalid), e => e.getStatus() === 400)
+  }
+  assert.equal((await validate({...expected, appId: null})).appId, null)
+  assert.equal((await validate(expected)).appId, 'mine')
+})
+
+test('a name lookup cannot substitute a different physical sandbox for guarded delete', async () => {
+  const f = fixture(availableRedis, stopped)
+  await assert.rejects(f.service.destroy('different-id', stopped.organizationId, expected), e => e.getStatus() === 409)
+  assert.equal(f.stats.writes, 0)
+  assert.deepEqual(f.stats.events, [])
+})
 test('optional repository callback leaves existing callers unchanged',async()=>{
  const f=fixture({pttl:async()=>-2});await f.repo.updateWhere(START.id,{updateData:{name:'renamed'},whereCondition:{state:'started'}})
  assert.equal(f.row().name,'renamed');assert.equal(f.stats.writes,1)
 })
+
+test('PostgreSQL rechecks dashboard deletion after a competing resume or reassignment commits',
+  {skip: !process.env.DSEC_TEST_DATABASE}, async () => {
+    const {DataSource, EntitySchema} = require('typeorm')
+    const {randomUUID} = require('node:crypto')
+    const {setTimeout: delay} = require('node:timers/promises')
+    const {Sandbox} = require('../entities/sandbox.entity.ts')
+    const table = 'test_guarded_delete_' + randomUUID().replaceAll('-', '')
+    const schema = new EntitySchema({
+      name: 'Sandbox', target: Sandbox, tableName: table,
+      columns: {
+        id: {type: 'uuid', primary: true}, organizationId: {type: String}, name: {type: String},
+        state: {type: String}, desiredState: {type: String}, pending: {type: Boolean},
+        labels: {type: 'jsonb'}, backupState: {type: String},
+      },
+    })
+    const db = await new DataSource({type: 'postgres', url: process.env.DSEC_TEST_DATABASE, entities: [schema]}).initialize()
+    const events = []
+    const emitter = {emit: name => events.push(name)}
+    const repo = new SandboxRepository(db, emitter, {invalidate() {}})
+    const service = Object.create(SandboxService.prototype)
+    Object.assign(service, {
+      sandboxRepository: repo, eventEmitter: emitter, redis: availableRedis, sandboxForkRepository: {find: async () => []},
+      findOneByIdOrName: (id, organizationId) => db.manager.findOneByOrFail(Sandbox, {id, organizationId}),
+      toSandboxDto: async sandbox => sandbox,
+    })
+    const deleteFromDashboard = () => SandboxController.prototype.deleteSandboxIfMatches.call(
+      {sandboxService: service}, {organizationId: stopped.organizationId}, stopped.id, expected,
+    )
+    try {
+      await db.query(`CREATE TABLE ${table} (
+        id uuid PRIMARY KEY, "organizationId" text, name text, state text, "desiredState" text,
+        pending boolean, labels jsonb, "backupState" text)`)
+      const {id, organizationId, name, state, desiredState, pending, labels, backupState} = stopped
+      await db.manager.insert(Sandbox, {id, organizationId, name, state, desiredState, pending, labels, backupState})
+      for (const change of [{labels: {app_id: 'other'}}, {desiredState: 'started', pending: true}]) {
+        await db.manager.update(Sandbox, id, {desiredState, pending, labels})
+        const writer = db.createQueryRunner()
+        await writer.connect()
+        try {
+          await writer.startTransaction()
+          await writer.manager.update(Sandbox, id, change)
+          const [{pid}] = await writer.query('SELECT pg_backend_pid() AS pid')
+          const deletion = assert.rejects(deleteFromDashboard(), e => e.getStatus() === 409)
+          // Wait until PostgreSQL itself reports our uncommitted UPDATE blocking the other transaction.
+          try {
+            const deadline = Date.now() + 5000
+            while (true) {
+              const [row] = await db.query(
+                'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+                [pid],
+              )
+              if (row.blocked) break
+              assert.ok(Date.now() < deadline, 'conditional delete did not reach the locked row')
+              await delay(10)
+            }
+          } finally {
+            await writer.commitTransaction()
+            await deletion
+          }
+          const result = await db.manager.findOneByOrFail(Sandbox, {id})
+          assert.equal(result.desiredState, change.desiredState ?? desiredState)
+          assert.deepEqual(result.labels, change.labels ?? labels)
+          assert.deepEqual(events, [])
+        } finally {
+          if (writer.isTransactionActive) await writer.rollbackTransaction()
+          await writer.release()
+        }
+      }
+      await db.manager.update(Sandbox, id, {desiredState, pending, labels})
+      await deleteFromDashboard()
+      assert.equal((await db.manager.findOneByOrFail(Sandbox, {id})).desiredState, 'destroyed')
+      assert.ok(events.includes(SandboxEvents.DESTROYED))
+    } finally {
+      try { await db.query(`DROP TABLE IF EXISTS ${table}`) } finally { await db.destroy() }
+    }
+  })
+
 test('actual PostgreSQL row barrier and real Redis lease reject in-flight DELETE; HTTP returns 503/Retry-After then release/expiry restore deletion', {skip:!process.env.DSEC_TEST_DATABASE||!process.env.DSEC_TEST_REDIS},async()=>{
  const {Pool}=require('pg'),Redis=require('ioredis'),{Controller,Delete,Module}=require('@nestjs/common'),{NestFactory}=require('@nestjs/core')
  const pool=new Pool({connectionString:process.env.DSEC_TEST_DATABASE}),redis=new Redis(process.env.DSEC_TEST_REDIS)

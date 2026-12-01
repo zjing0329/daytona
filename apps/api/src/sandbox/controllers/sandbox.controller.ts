@@ -21,9 +21,11 @@ import {
   RawBodyRequest,
   Next,
   ParseBoolPipe,
+  ParseUUIDPipe,
 } from '@nestjs/common'
 import { SandboxService } from '../services/sandbox.service'
 import { CreateSandboxDto } from '../dto/create-sandbox.dto'
+import { DeleteSandboxIfMatchesDto } from '../dto/delete-sandbox-if-matches.dto'
 import {
   ApiOAuth2,
   ApiResponse,
@@ -425,6 +427,39 @@ export class SandboxController {
     @Param('sandboxIdOrName') sandboxIdOrName: string,
   ): Promise<SandboxDto> {
     const sandbox = await this.sandboxService.destroy(sandboxIdOrName, authContext.organizationId)
+    return this.sandboxService.toSandboxDto(sandbox)
+  }
+
+  @Post(':sandboxId/delete-if-matches')
+  @HttpCode(200)
+  @SkipThrottle({ authenticated: true })
+  @ThrottlerScope('sandbox-lifecycle')
+  @ApiOperation({
+    summary: 'Delete sandbox if its state and application binding still match',
+    operationId: 'deleteSandboxIfMatches',
+  })
+  @ApiParam({ name: 'sandboxId', description: 'Physical sandbox ID', type: 'string' })
+  @ApiResponse({ status: 200, type: SandboxDto })
+  @ApiResponse({ status: 409, description: 'The sandbox changed or a lifecycle operation is pending' })
+  @UseGuards(OrganizationAuthContextGuard, SandboxAccessGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.DELETE_SANDBOXES])
+  @Audit({
+    action: AuditAction.DELETE,
+    targetType: AuditTarget.SANDBOX,
+    targetIdFromRequest: (req) => req.params.sandboxId,
+    targetIdFromResult: (result: SandboxDto) => result?.id,
+  })
+  async deleteSandboxIfMatches(
+    @IsOrganizationAuthContext() authContext: OrganizationAuthContext,
+    @Param('sandboxId', ParseUUIDPipe) sandboxId: string,
+    @Body() { state, desiredState, appId, appLabel }: DeleteSandboxIfMatchesDto,
+  ): Promise<SandboxDto> {
+    const sandbox = await this.sandboxService.destroy(sandboxId, authContext.organizationId, {
+      state,
+      desiredState,
+      appId,
+      appLabel,
+    })
     return this.sandboxService.toSandboxDto(sandbox)
   }
 

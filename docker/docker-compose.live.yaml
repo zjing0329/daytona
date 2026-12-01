@@ -4,9 +4,9 @@
 services:
   api:
     environment:
-      PROXY_DOMAIN: modeltest.cloud
+      PROXY_DOMAIN: deepdiver.cn
       PROXY_PROTOCOL: https
-      PROXY_TEMPLATE_URL: https://{{PORT}}-{{sandboxId}}.modeltest.cloud
+      PROXY_TEMPLATE_URL: https://{{PORT}}-{{sandboxId}}.deepdiver.cn
       # Each named throttler requires both TTL and limit. Empty create values
       # disable only that bucket; authenticated/lifecycle limits still apply.
       # Authenticated counters are shared per organization.

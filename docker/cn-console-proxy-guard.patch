@@ -1,0 +1,42 @@
+--- a/cn-console-control-20261201.py
++++ b/cn-console-control-20261201.py
+@@ -74,3 +74,3 @@
+     source=live.read_text()
+-    for service,settings in {'api':{'PUBLIC_OIDC_DOMAIN':domain+'/dex','DASHBOARD_URL':domain+'/dashboard'},'proxy':{'OIDC_PUBLIC_DOMAIN':domain+'/dex'}}.items():
++    for service,settings in {'api':{'PUBLIC_OIDC_DOMAIN':domain+'/dex','DASHBOARD_URL':domain+'/dashboard'}}.items():
+         pattern=r'(?m)^(  '+service+r':\n(?:    #[^\n]*\n)*    environment:\n)'
+@@ -86,5 +86,7 @@
+     diff={k for k in set(old)|set(e) if old.get(k)!=e.get(k)}
+-    assert diff=={'api':{'DASHBOARD_URL','PUBLIC_OIDC_DOMAIN'},'dex':set(),'proxy':{'OIDC_PUBLIC_DOMAIN'}}[name],(name,diff)
++    assert diff=={'api':{'DASHBOARD_URL','PUBLIC_OIDC_DOMAIN'},'dex':set()}[name],(name,diff)
+     if name=='dex':assert any(x['target']=='/srv/dex/web/templates/password.html' and x['read_only'] for x in cfg['volumes'])
+ def up(name):
++    if name not in ('dex', 'api'):
++        raise ValueError('Console releases only manage Dex and the API')
+     cmd(*compose(name),'up','-d','--no-deps','--no-build','--pull','never',name)
+@@ -95,5 +97,5 @@
+         assert re.fullmatch(r'\$2[aby]\$12\$[./A-Za-z0-9]{53}',yaml.safe_load(dexfile.read_bytes())['staticPasswords'][0]['hash'])
+-        for n in ('dex','api','proxy'): check_render(n)
++        for n in ('dex','api'): check_render(n)
+         assert fleet()['jobs']=='0','active runner jobs'
+-        for n in ('dex','api','proxy'):
++        for n in ('dex','api'):
+             changed.append(n);up(n)
+@@ -101,3 +103,2 @@
+             if n=='api':waitfor(lambda:getjson(3000,'/api/config')['oidc']['issuer']==domain+'/dex' and getjson(3000,'/api/config')['dashboardUrl']==domain+'/dashboard')
+-            if n=='proxy':waitfor(lambda:inspect('proxy')['State']['Running'] and cmd('curl','-s','-o','/dev/null','-w','%{http_code}','--max-time','2','http://127.0.0.1:4000/')!='000')
+         print('native control services online; callback and internal discovery verified')
+@@ -105,3 +106,3 @@
+         for f in files:replace(f,(save/f.name).read_text())
+-        for n in ('dex','api','proxy'):
++        for n in ('dex','api'):
+             if n in changed: up(n)
+@@ -129,2 +130,8 @@
+ if sys.argv[1]=='switch':
++    # The shared toolbox proxy also serves active student and editor sandboxes.
++    # If its issuer must change, stage that data-plane change independently.
++    proxy = inspect('proxy')
++    env = dict(item.split('=', 1) for item in proxy['Config']['Env'])
++    if env.get('OIDC_PUBLIC_DOMAIN') != domain+'/dex':
++        sys.exit('Shared proxy issuer needs a separate drained or rolling deployment before console switch')
+     if not save.exists(): before()

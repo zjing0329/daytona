@@ -29,3 +29,19 @@ source 69bfed6. The Runner build-input projection matches the upgraded unified
 source, so the API rollout retains the existing Runner image and its truthful
 source label. The private deployment receipt records the actual API image and
 revision after rollout. Preserve image digests for rollback.
+
+### Console releases and the shared toolbox proxy
+
+The [CN rollout patch](../../docker/cn-console-proxy-guard.patch) records the
+change applied to the December 1 console script. The CN console uses the API and Dex. Keep the shared toolbox proxy on port
+4000 out of the console Compose service list, including rollback. Use explicit
+service names and `--no-deps`. If the proxy's public issuer also needs updating,
+deploy that change separately. An empty Daytona job queue does not account for
+students running between tool calls or editors they will open later.
+
+For a single-proxy maintenance window, pause new batch submissions at both RL
+entry points, allow admitted batches to finish, and confirm with their owning
+runners that no student or editor remains active. Check outstanding tool
+receipts and Daytona jobs before replacing the proxy. For a rolling change,
+verify upload and command execution through the replacement from the
+provisioner's network before switching traffic, then drain the old proxy.
